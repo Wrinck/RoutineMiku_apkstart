@@ -9,6 +9,18 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const store = require('./store');
+const { t } = require('./i18n');
+const { autoRotateSetting } = require('./orientation');
+
+/**
+ * 镜像内「自动旋转」开关要写进 guest 的值（'1' 开 / '0' 关）。
+ * 面板方向不由它决定 —— setOrientation / resetDisplayOverrides 里紧跟的
+ * `wm user-rotation lock 0` + `wm set-ignore-orientation-request` 才是方向权威。
+ * 这里只是让系统设置里的开关显示为「开」，满足应用读取该 setting 的期望。
+ */
+function guestAutoRotate() {
+  try { return autoRotateSetting(store.getSettings()); } catch (_) { return '1'; }
+}
 
 /**
  * 平板排版的逻辑密度。
@@ -44,55 +56,57 @@ function friendlyInstallError(raw) {
   const code = /INSTALL_[A-Z_]+/.exec(raw);
   const tag = code ? code[0] : '';
   const table = {
-    INSTALL_FAILED_NO_MATCHING_ABIS:
-      '安装失败：这个应用只提供 ARM 原生库（多数国产应用如此），'
-      + '当前系统镜像没有 ARM 转译层。ApkStart 会自动切换到内置新版翻译层的兼容镜像并重试。',
-    INSTALL_FAILED_OLDER_SDK:
-      '安装失败：应用要求的 Android 版本高于当前运行时（需更高系统镜像）。',
-    INSTALL_PARSE_FAILED_NO_CERTIFICATES:
-      '安装失败：APK 没有有效签名，无法安装。',
-    INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES:
-      '安装失败：与已安装版本签名不一致，请先卸载旧版再装。',
-    INSTALL_FAILED_VERSION_DOWNGRADE:
-      '安装失败：设备上已安装更高版本，不能降级覆盖。',
-    INSTALL_FAILED_INSUFFICIENT_STORAGE:
-      '安装失败：运行时磁盘空间不足，请清理后重试。',
-    INSTALL_FAILED_INVALID_APK:
-      '安装失败：APK 文件损坏或不完整（可能下载未完成），请重新获取。',
-    INSTALL_FAILED_INVALID_URI: '安装失败：APK 路径含特殊字符，请把文件移到纯英文路径后重试。',
-    INSTALL_FAILED_ALREADY_EXISTS: '安装失败：已存在同名应用且签名不同，请先卸载。',
-    INSTALL_FAILED_UPDATE_INCOMPATIBLE: '安装失败：与已安装版本签名不一致，请先卸载旧版。',
-    INSTALL_FAILED_DEPRECATED_SDK_VERSION:
-      '安装失败：这是面向很老 Android 版本的应用（targetSdk 过低），Android 14 默认禁止安装。'
-      + 'ApkStart 会自动用官方绕过参数重试。',
-    INSTALL_FAILED_TEST_ONLY: '安装失败：这是仅供测试的应用包，已自动加上测试包参数重试。',
-    INSTALL_FAILED_MISSING_SHARED_LIBRARY: '安装失败：应用依赖的设备特性（如特定厂商库）在当前运行时不存在。',
-    INSTALL_FAILED_USER_RESTRICTION: '安装失败：系统限制了安装，请重启运行时后重试。',
-    INSTALL_FAILED_CONFLICTING_PROVIDER: '安装失败：与已有应用的 ContentProvider 冲突，请卸载冲突应用。',
-    INSTALL_FAILED_INTERNAL_ERROR: '安装失败：系统内部错误（常见于存储空间不足或开机未完成），请重启运行时后重试。',
+    INSTALL_FAILED_NO_MATCHING_ABIS: t('adb.install.INSTALL_FAILED_NO_MATCHING_ABIS'),
+    INSTALL_FAILED_OLDER_SDK: t('adb.install.INSTALL_FAILED_OLDER_SDK'),
+    INSTALL_PARSE_FAILED_NO_CERTIFICATES: t('adb.install.INSTALL_PARSE_FAILED_NO_CERTIFICATES'),
+    INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES: t('adb.install.INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES'),
+    INSTALL_FAILED_VERSION_DOWNGRADE: t('adb.install.INSTALL_FAILED_VERSION_DOWNGRADE'),
+    INSTALL_FAILED_INSUFFICIENT_STORAGE: t('adb.install.INSTALL_FAILED_INSUFFICIENT_STORAGE'),
+    INSTALL_FAILED_INVALID_APK: t('adb.install.INSTALL_FAILED_INVALID_APK'),
+    INSTALL_FAILED_INVALID_URI: t('adb.install.INSTALL_FAILED_INVALID_URI'),
+    INSTALL_FAILED_ALREADY_EXISTS: t('adb.install.INSTALL_FAILED_ALREADY_EXISTS'),
+    INSTALL_FAILED_UPDATE_INCOMPATIBLE: t('adb.install.INSTALL_FAILED_UPDATE_INCOMPATIBLE'),
+    INSTALL_FAILED_DEPRECATED_SDK_VERSION: t('adb.install.INSTALL_FAILED_DEPRECATED_SDK_VERSION'),
+    INSTALL_FAILED_TEST_ONLY: t('adb.install.INSTALL_FAILED_TEST_ONLY'),
+    INSTALL_FAILED_MISSING_SHARED_LIBRARY: t('adb.install.INSTALL_FAILED_MISSING_SHARED_LIBRARY'),
+    INSTALL_FAILED_USER_RESTRICTION: t('adb.install.INSTALL_FAILED_USER_RESTRICTION'),
+    INSTALL_FAILED_CONFLICTING_PROVIDER: t('adb.install.INSTALL_FAILED_CONFLICTING_PROVIDER'),
+    INSTALL_FAILED_INTERNAL_ERROR: t('adb.install.INSTALL_FAILED_INTERNAL_ERROR'),
   };
   const msg = table[tag];
-  return msg ? `${msg}（${tag}）` : `安装失败：${raw}`;
+  return msg ? t('adb.install.withTag', [msg, tag]) : t('adb.install.failedRaw', [raw]);
 }
+
+/**
+ * 反模拟 / 安全校验关键词：应用主动检测到模拟器或转译环境后退出。
+ * 这类是应用自身的限制（校验传感器、基带、SafetyNet/Play Integrity 等），
+ * 不是 ApkStart 的故障，也不要谎称「切换镜像就能解决」——0.6.3 只有一份带
+ * 翻译层的通用镜像，没有第二套可切。必须在文案里如实说清并指向手册 6.3。
+ */
+const ANTI_EMULATOR_RE = /anti[-_ ]?emulat|emulator.?detect|检测到.{0,6}(模拟|虚拟|调试)|反模拟|反仿真|反调试|anti[-_ ]?debug|safetynet|play.?integrity|cts.?profile|hook.?detect/i;
 
 /** 把启动后的崩溃日志翻译成能看懂的原因 */
 function friendlyLaunchError(raw, pkg) {
-  const t = String(raw || '');
-  if (/DoBadTrampoline|libndk_translation|houdini|SIGABRT.*arm/i.test(t)) {
-    return `${pkg || '应用'} 启动后崩溃：ARM 翻译层与该应用的信号处理不兼容。`
-      + 'ApkStart 会自动切换到 Android 14 兼容镜像后重试。';
+  const text = String(raw || '');
+  const name = pkg || t('adb.launch.appName');
+  if (ANTI_EMULATOR_RE.test(text)) {
+    return t('adb.launch.antiEmulator', [name]);
   }
-  if (/UnsatisfiedLinkError|dlopen failed|couldn't find "lib|\.so.*not found/i.test(t)) {
-    return `${pkg || '应用'} 启动后崩溃：缺少设备原生库（应用可能只提供 ARM 版本）。`
-      + '会自动切换到带 ARM 翻译层的兼容镜像后重试。';
+  if (/DoBadTrampoline|libndk_translation|houdini|SIGABRT.*arm/i.test(text)) {
+    return t('adb.launch.translationCrash', [name]);
   }
-  if (/ClassNotFoundException|NoClassDefFoundError|AndroidRuntime/i.test(t)) {
-    return `${pkg || '应用'} 启动即崩溃（应用内部异常，可能与模拟器环境或缺少 Google 服务有关）。`;
+  if (/UnsatisfiedLinkError|dlopen failed|couldn't find "lib|\.so.*not found/i.test(text)) {
+    return t('adb.launch.missingNativeLib', [name]);
   }
-  if (/java\.lang\.SecurityException|Permission Denial/i.test(t)) {
-    return `${pkg || '应用'} 启动失败：系统拒绝了启动请求（权限或签名问题）。`;
+  if (/ClassNotFoundException|NoClassDefFoundError|AndroidRuntime/i.test(text)) {
+    return t('adb.launch.appException', [name]);
   }
-  return `${pkg || '应用'} 未能启动${t ? `：${t.slice(0, 240)}` : '（进程未存活）'}`;
+  if (/java\.lang\.SecurityException|Permission Denial/i.test(text)) {
+    return t('adb.launch.denied', [name]);
+  }
+  return text
+    ? t('adb.launch.failedWithLog', [name, text.slice(0, 240)])
+    : t('adb.launch.failedNoProcess', [name]);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -213,6 +227,61 @@ function parseStatList(text) {
   return rows;
 }
 
+/**
+ * Android locale 骨架归一化。
+ *
+ * 0.6.5 的 bug 是把目标语言写进首选列表后，
+ * 又拿 `settings get system system_locales` 当成「界面语言已生效」。
+ * 实际上那只是**首选语言列表**，界面语言看的是 `persist.sys.locale` /
+ * ActivityManager 的当前 configuration。这里统一归一，避免再把
+ * `zh-Hans-CN,en-US` 与 `zh-TW` 混为一谈。
+ */
+function normalizeGuestLocale(value) {
+  const s = String(value || '').trim().replace(/_/g, '-');
+  if (!s || /^(off|false|auto)$/i.test(s)) return '';
+  const lower = s.toLowerCase();
+  if (lower === 'zh' || lower.startsWith('zh-')) {
+    if (/hant|tw|hk|mo/.test(lower)) return 'zh-Hant';
+    return 'zh-Hans';
+  }
+  const first = lower.split('-')[0];
+  return first ? first.charAt(0).toUpperCase() + first.slice(1) : '';
+}
+
+/** want/got 是否表示同一种界面语言；只写语言时接受任意地区，写了脚本/地区后不再放宽。 */
+function guestLocaleMatches(want, got) {
+  const w = normalizeGuestLocale(want);
+  const g = normalizeGuestLocale(got);
+  if (!w || !g) return false;
+  if (w === g) return true;
+  if (!w.includes('-') || !g.includes('-')) {
+    return w.split('-')[0].toLowerCase() === g.split('-')[0].toLowerCase();
+  }
+  return false;
+}
+
+/** `settings get system system_locales` 返回的是逗号分隔列表，只有第一项代表首选语言。 */
+function parseSystemLocales(text) {
+  const s = String(text || '').trim();
+  if (!s || /^(null|none|unknown)$/i.test(s)) return '';
+  return s.split(',')[0].trim().replace(/^['"]|['"]$/g, '');
+}
+
+/** 从 `cmd activity get-config` / `dumpsys activity locales` 里取当前 locale。 */
+function parseConfigLocale(text) {
+  const s = String(text || '');
+  const patterns = [
+    /(?:^|\n)[ \t]*locale\s*[=:]\s*([A-Za-z][A-Za-z0-9_-]*)/i,
+    /\blocale\s*[=:]\s*([A-Za-z][A-Za-z0-9_-]*)/i,
+    /(?:^|\n)[ \t]*(?:current|default)\s*:\s*([A-Za-z][A-Za-z0-9_-]*)/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(s);
+    if (m) return m[1].trim();
+  }
+  return '';
+}
+
 class AdbClient {
   constructor({ adbPath, serial }) {
     this.adbPath = adbPath || 'adb';
@@ -271,7 +340,7 @@ class AdbClient {
           // adb install 的失败原因写在 stdout 且退出码非 0；
           // 旧版只看 stderr，导致用户永远只看到一句空泛的「失败」。
           const text = [stdout, stderr, err.message].filter(Boolean).join('\n').trim();
-          const e = new AdbError(`adb ${finalArgs.join(' ')} 失败: ${text}`, stderr, err.code);
+          const e = new AdbError(t('adb.exec.failed', [finalArgs.join(' '), text]), stderr, err.code);
           e.stdout = stdout;
           e.raw = text;
           return reject(e);
@@ -441,15 +510,18 @@ class AdbClient {
    *  - NO_MATCHING_ABIS 抛带 code 的错误，交给上层自动切换兼容镜像。
    */
   async install(apkPath) {
-    if (!fs.existsSync(apkPath)) throw new Error(`APK 不存在: ${apkPath}`);
+    if (!fs.existsSync(apkPath)) throw new Error(t('adb.install.missingApk', [apkPath]));
     const staged = stageApk(apkPath);
     const file = staged.path;
+    // -d：允许版本降级。卸载重装 / 旧 AVD 里残留更高 versionCode 时，
+    // 设备会报 INSTALL_FAILED_VERSION_DOWNGRADE（issue #166），但用户装 APK
+    // 的意图本来就是覆盖安装；不降级反而会卡死在「没有已安装应用却装不上」。
     const variants = [
       // -g 自动授予运行时权限，省掉应用里的授权弹窗；部分镜像不支持则自动降级去掉
-      ['install', '-r', '-t', '-g', '--bypass-low-target-sdk-block', file],
-      ['install', '-r', '-t', '--bypass-low-target-sdk-block', file],
-      ['install', '-r', '-t', file],
-      ['install', '-r', file],
+      ['install', '-r', '-t', '-d', '-g', '--bypass-low-target-sdk-block', file],
+      ['install', '-r', '-t', '-d', '--bypass-low-target-sdk-block', file],
+      ['install', '-r', '-t', '-d', file],
+      ['install', '-r', '-d', file],
     ];
     let last = '';
     let timeout = 240000;
@@ -492,7 +564,7 @@ class AdbClient {
           // 没拿到明确错误码：最后一种写法再试
         }
       }
-      const err = new Error(friendlyInstallError(last || '安装失败，未获得明确原因'));
+      const err = new Error(friendlyInstallError(last || t('adb.install.noReason')));
       err.code = (/INSTALL_[A-Z_]+/.exec(last) || [])[0] || 'INSTALL_UNKNOWN';
       err.raw = last;
       throw err;
@@ -503,13 +575,13 @@ class AdbClient {
 
   /** 拆分 APK（.apks / .xapk 解出来的多个分片）走 install-multiple */
   async installMultiple(apkPaths) {
-    if (!apkPaths || !apkPaths.length) throw new Error('没有可安装的分片 APK');
+    if (!apkPaths || !apkPaths.length) throw new Error(t('adb.install.noSplits'));
     const staged = apkPaths.map((p) => stageApk(p));
     const files = staged.map((s) => s.path);
     const totalBytes = staged.reduce((n, s) => n + (fs.existsSync(s.path) ? fs.statSync(s.path).size : 0), 0);
     const timeout = installTimeoutMs(totalBytes);
     try {
-      for (const extra of [['-r', '-t', '--bypass-low-target-sdk-block'], ['-r', '-t']]) {
+      for (const extra of [['-r', '-t', '-d', '--bypass-low-target-sdk-block'], ['-r', '-t', '-d'], ['-r', '-t']]) {
         try {
           // eslint-disable-next-line no-await-in-loop
           const { stdout } = await this.exec(['install-multiple', ...extra, ...files], { timeout });
@@ -526,7 +598,7 @@ class AdbClient {
           throw new Error(friendlyInstallError(raw));
         }
       }
-      throw new Error('拆分 APK 安装失败');
+      throw new Error(t('adb.install.splitFailed'));
     } finally {
       staged.forEach((s) => unstage(s.staged ? s.path : null));
     }
@@ -599,8 +671,10 @@ class AdbClient {
       // eslint-disable-next-line no-await-in-loop
       const pid = await this.shell(`pidof ${pkg}`, { timeout: 6000 }).catch(() => '');
       if (String(pid).trim()) return { ok: true };
+      // 350ms 轮询（原 1000ms）：进程一出现就更快确认存活、让启动流程往下走。
+      // pidof 是轻量 shell，密一点不会增加可感知负担，但对「点开到出画面」有直接收益。
       // eslint-disable-next-line no-await-in-loop
-      await sleep(1000);
+      await sleep(350);
     }
     let crash = '';
     try {
@@ -653,7 +727,7 @@ class AdbClient {
       // eslint-disable-next-line no-await-in-loop
       const alive = await this.waitAppAlive(pkg, 6000);
       if (alive.ok) return out;
-      if (alive.uncertain) return `${out}\n（应用仍在加载中）`;
+      if (alive.uncertain) return `${out}\n${t('adb.launch.stillLoading')}`;
       lastError = alive.crash || lastError;
       // 崩溃日志明确指向 ARM 翻译层时不再重试，直接交给上层切换兼容镜像
       if (/DoBadTrampoline|libndk_translation|UnsatisfiedLinkError|dlopen failed/i.test(alive.crash || '')) {
@@ -805,6 +879,8 @@ class AdbClient {
   /** 清除应用数据 */
   async clearData(pkg) {
     await this.shell(`pm clear ${pkg}`);
+    // 数据清掉权限也一起掉了，必须让下次启动重新授，不能命中 permGranted 缓存
+    try { store.upsertApp({ package: pkg, permGranted: false }); } catch (_) { /* ignore */ }
   }
 
   /** 导出应用数据（Windows/调试版可用 run-as；否则走 adb backup 兜底） */
@@ -825,8 +901,18 @@ class AdbClient {
    * 把应用申请的运行时权限一次性授掉。
    * 不授会有两个后果：① 首次启动弹系统授权框，用户看到的是「应用没打开」；
    * ② 清过数据（pm clear）之后权限会掉，应用起来就卡在授权页。
+   *
+   * 性能：`dumpsys package` 在 guest 里要起一次 app_process（实测 1~3s），
+   * 每条 `pm grant` / `cmd appops set` 又是各起一次。红果这种十几个权限的应用，
+   * 光这一段就吃掉 20 秒以上（日志里 permissions granted 从 +18s 到 +42s）。
+   * 权限授过之后状态是持久的，除非重装或 pm clear 才会掉，
+   * 所以授完在 apps.json 里记一笔，后续启动直接跳过；清数据/重装时把标记清掉。
    */
   async grantRuntimePermissions(pkg) {
+    try {
+      const rec = store.getApp(pkg);
+      if (rec && rec.permGranted === true) return [];
+    } catch (_) { /* 读不到记录就当没授过 */ }
     let dump = '';
     try {
       dump = await this.shell(`dumpsys package ${pkg}`, { timeout: 20000 });
@@ -855,6 +941,8 @@ class AdbClient {
       await this.shell(cmds.join(' ; '), { timeout: 20000 }).catch(() => '');
       granted.push(...denied);
     }
+    // 只有真的跑完命令才记标记：中途失败下次还会重试，不会留下「以为授过」的假状态
+    try { store.upsertApp({ package: pkg, permGranted: true }); } catch (_) { /* ignore */ }
     return granted;
   }
 
@@ -876,6 +964,10 @@ class AdbClient {
       'settings put global transition_animation_scale 0',
       'settings put global animator_duration_scale 0',
       'settings put system screen_off_timeout 2147483647',
+      // 大屏任务栏：平板密度下 Pixel Launcher 会在底部常驻一条 Taskbar，
+      // 盖住应用内容、按键挤在左下角（用户反馈的「按键错位」）。
+      // 见 disableLauncherTaskbar()：这里每次启动都补一刀，幂等且只多一次往返。
+      'settings put global enable_taskbar 0',
       // 联网验证：安卓默认拿 connectivitycheck.gstatic.com 判断「是否真能上网」，
       // 国内连不上它，系统就一直给网络打「!」标记（已连接但无法访问互联网），
       // 部分应用据此自我判定离线、拒绝加载内容。换成国内返回 204 的端点。
@@ -921,8 +1013,11 @@ class AdbClient {
    */
   async setOrientation(landscape) {
     try {
-      // 自动旋转必须关掉（否则传感器会乱转）。
-      await this.shell('settings put system accelerometer_rotation 0; wm size reset', { timeout: 15000 });
+      // 自动旋转开关默认打开（0.5.9）：写 guest 的 accelerometer_rotation=1，
+      // 让系统设置里那个开关是「开」的。方向本身由下面的 wm user-rotation lock 0
+      // + set-ignore-orientation-request 决定，不受传感器影响，所以不会乱转。
+      // 用户可在设置 →「镜像自动旋转」关掉，回到旧的锁定 0 行为。
+      await this.shell(`settings put system accelerometer_rotation ${guestAutoRotate()}; wm size reset`, { timeout: 15000 });
       // 方向锁 **0**（不是 1）。物理面板的方向已经由 hw.lcd.width/height 决定
       // （见 doctor.lcdFor），这里再锁 1 等于把横面板又转成竖逻辑空间，
       // 结果就是画面躺倒 90° —— 这正是「横屏没弄好」的直接原因。
@@ -945,6 +1040,72 @@ class AdbClient {
     }
   }
 
+  /**
+   * 关掉大屏任务栏（Android 12L+ 的 Taskbar）。
+   *
+   * 为什么需要：平板排版把 density 压到 190dpi，720 宽 ⇒ sw606dp，
+   * 越过了 Android 的 600dp 大屏断点。Pixel Launcher 于是在屏幕底部常驻
+   * 一条 NAVIGATION_BAR_PANEL 类型的任务栏：半透明、盖住应用内容，
+   * 返回/主页/最近三个键被挤到左下角 —— 就是用户截图里的「按键错位」。
+   *
+   * 它不是系统导航栏（gestural overlay 那个），所以 policy_control immersive
+   * 关不掉它，只能关 global enable_taskbar；而且 Launcher 只在启动时读一次，
+   * 已经起来了就得让它重启才生效。两个启动器包名都点一遍，覆盖 Play 版和 AOSP 版。
+   */
+  async disableLauncherTaskbar() {
+    try {
+      await this.shell('settings put global enable_taskbar 0', { timeout: 10000 });
+      // grep -c 命中 0 行时退出码是 1，补 || true 免得被当成命令失败
+      const out = await this.shell(
+        'dumpsys window windows | grep -c "Window #.*Taskbar" || true',
+        { timeout: 12000 },
+      ).catch(() => '0');
+      const alive = parseInt(String(out).trim(), 10) || 0;
+      if (alive > 0) {
+        await this.shell(
+          'am force-stop com.google.android.apps.nexuslauncher; am force-stop com.android.launcher3',
+          { timeout: 12000 },
+        ).catch(() => '');
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * 等应用真的画出第一帧。
+   *
+   * 「窗口接上了」和「用户能看到画面」是两件事：Application 进程起来后，
+   * Android 12+ 会先挂一屏系统 Splash（应用图标 + 白底），Activity 完成首帧
+   * 才会把它撤掉。开机动画如果在这一步之前就淡出，用户看到的就是一张白底图，
+   * 以为卡死了 —— 所以启动动画要守到系统 Splash 窗口消失再收。
+   *
+   * 判定：窗口列表里不再有 "Splash Screen" 记录，且焦点落在目标包上。
+   * 超时返回 false，调用方照常收动画（不能因为判定失败把用户永远关在动画里）。
+   */
+  async waitForAppFirstFrame(pkg, { timeoutMs = 12000, intervalMs = 350 } = {}) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      // 必须用 `dumpsys window`（WINDOW MANAGER 全量），不能用
+      // `dumpsys window windows`：后者只列窗口，**没有 mCurrentFocus 这一行**，
+      // focusOnApp 于是永远是 false，判定必然超时 —— 表现就是应用明明已经画出
+      // 画面，开机动画还要再钉满 12 秒才肯淡出。
+      const out = await this.shell(
+        'dumpsys window | grep -E "Splash Screen|mCurrentFocus" | head -8',
+        { timeout: 8000 },
+      ).catch(() => '');
+      const s = String(out);
+      if (s.trim()) {
+        const splashAlive = /Splash Screen/.test(s);
+        const focusOnApp = s.indexOf(pkg) >= 0;
+        if (!splashAlive && focusOnApp) return true;
+      }
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    return false;
+  }
+
   /** 启动时清掉旧版本残留的 wm size / density 覆盖（持久化在 /data，会一直躺倒） */
   async resetDisplayOverrides(landscape = false) {
     try {
@@ -955,10 +1116,13 @@ class AdbClient {
       // 左上角一小块、右边一大片空白，也就是用户说的「墨读没有填满窗口」。
       // 现在在这里连同 size 一起重设，启动路径上不再有中途改密度。
       await this.shell(`wm size reset; wm density ${tabletDensity()}`, { timeout: 15000 });
-      await this.shell('settings put system accelerometer_rotation 0', { timeout: 15000 });
+      await this.shell(`settings put system accelerometer_rotation ${guestAutoRotate()}`, { timeout: 15000 });
       // 与 setOrientation 保持一致：面板方向说了算，逻辑方向锁 0。
       await this.shell('wm user-rotation lock 0', { timeout: 15000 });
       await this.shell(`wm set-ignore-orientation-request ${landscape ? 'true' : 'false'}`, { timeout: 15000 });
+      // 平板密度一设，Launcher 的任务栏就跟着起来（sw>=600dp）。它只在启动时
+      // 读一次 enable_taskbar，所以这里除了写开关，还要在它已经起来时重启一次。
+      await this.disableLauncherTaskbar();
       return true;
     } catch (_) {
       return false;
@@ -1025,20 +1189,54 @@ class AdbClient {
   }
 
   /**
-   * 保证系统语言是简体中文。
-   * persist.sys.locale 是 SELinux 保护的只读属性，运行时改不了（会报
-   * "Failed to set property"），真正生效靠 emulator 启动时的 -prop 注入。
-   * 这里做的是能做的部分：把应用级 locale 和时区设好，让界面立刻中文、时间正确。
+   * 补齐与系统语言相关的「可写」设置：时区和 24 小时制。
+   *
+   * 这里**故意不再写首选语言列表**：
+   * 0.6.5 就是因为把目标语言写进去后又被 `_ensureSystemLocale()` 读回来，
+   * 误判成「界面语言已生效」，导致冷启动重试永远走不到（issue #162）。
+   * 系统界面语言只能靠 emulator 的 `-change-locale` 或用户在安卓设置里
+   * 手动把目标语言拖到第一位；普通 adb shell 改不了 persist.sys.locale。
    */
-  async ensureChineseLocale(locale = 'zh-CN') {
-    const cmds = [
-      'settings put system system_locales ' + locale,
-      'setprop persist.sys.timezone Asia/Shanghai',
-      // 24 小时制 + 中文常见的日期格式
-      'settings put system time_12_24 24',
-    ];
+  async ensureLocaleExtras(locale = 'zh-CN') {
+    const want = normalizeGuestLocale(locale);
+    const cmds = ['settings put system time_12_24 24'];
+    if (!want || want.startsWith('zh')) {
+      cmds.unshift('setprop persist.sys.timezone Asia/Shanghai');
+    }
     await this.shell(cmds.join(' ; '), { timeout: 12000 }).catch(() => '');
     return true;
+  }
+
+  /** 兼容旧调用名；语义改为「只补可写设置」，不再污染 locale 检测。 */
+  async ensureChineseLocale(locale = 'zh-CN') {
+    return this.ensureLocaleExtras(locale);
+  }
+
+  /**
+   * 读取**当前真正生效**的安卓系统语言。
+   *
+   * 优先级：persist.sys.locale（系统语言设置页写出来的值）>
+   * ActivityManager 当前 configuration > 首选语言列表（仅作诊断，不判定生效）。
+   * 只读不改，避免再次制造「写进去 = 生效」的假象。
+   */
+  async activeLocale() {
+    const [propRaw, preferredRaw, configRaw] = await Promise.all([
+      this.shell('getprop persist.sys.locale', { timeout: 6000 }).catch(() => ''),
+      this.shell('settings get system system_locales', { timeout: 6000 }).catch(() => ''),
+      this.shell('cmd activity get-config', { timeout: 6000 }).catch(() => ''),
+    ]);
+    let config = parseConfigLocale(configRaw);
+    let source = config ? 'config' : '';
+    if (!config) {
+      const dump = await this.shell('dumpsys activity locales', { timeout: 8000 }).catch(() => '');
+      config = parseConfigLocale(dump);
+      if (config) source = 'dumpsys';
+    }
+    const prop = String(propRaw || '').trim();
+    const preferred = parseSystemLocales(preferredRaw);
+    if (!source && prop) source = 'prop';
+    if (!source && preferred) source = 'preferred';
+    return { prop, preferred, config, effective: prop || config || '', source };
   }
 
   /** 当前逻辑分辨率（横屏切换后窗口要按它算宽高比） */
@@ -1085,4 +1283,5 @@ class AdbClient {
 module.exports = {
   AdbClient, AdbError, parseStatList, friendlyInstallError, friendlyLaunchError,
   componentArg, parseResolvedActivity, parseDeviceState, isUnauthorizedError, parsePmPaths,
+  normalizeGuestLocale, guestLocaleMatches, parseSystemLocales, parseConfigLocale,
 };

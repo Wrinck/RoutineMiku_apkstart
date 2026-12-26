@@ -9,6 +9,7 @@
  * 运行：node test/preflight-test.js
  */
 const assert = require('assert/strict');
+const fs = require('fs');
 const path = require('path');
 
 const preflight = require('../src/core/preflight');
@@ -83,10 +84,18 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
     assert.equal(preflight.recommendGpu({ vendor: 'nvidia', accelOk: false, vramMB: 8192 }).gpuMode, 'software');
   });
 
-  test('NVIDIA + 加速 → host；AMD/Intel → swangle', () => {
+  test('NVIDIA/AMD/Intel + 加速 → host（独显/核显都用上硬件渲染）', () => {
     assert.equal(preflight.recommendGpu({ vendor: 'nvidia', accelOk: true, vramMB: 8192 }).gpuMode, 'host');
-    assert.equal(preflight.recommendGpu({ vendor: 'amd', accelOk: true, vramMB: 2048 }).gpuMode, 'swangle');
-    assert.equal(preflight.recommendGpu({ vendor: 'intel', accelOk: true, vramMB: 2048 }).gpuMode, 'swangle');
+    assert.equal(preflight.recommendGpu({ vendor: 'amd', accelOk: true, vramMB: 2048 }).gpuMode, 'host');
+    assert.equal(preflight.recommendGpu({ vendor: 'intel', accelOk: true, vramMB: 2048 }).gpuMode, 'host');
+  });
+
+  test('核显共享内存报显存 0，不该被误判成弱显卡降到 swangle', () => {
+    assert.equal(preflight.recommendGpu({ vendor: 'intel', accelOk: true, vramMB: 0 }).gpuMode, 'host');
+  });
+
+  test('显存真的小（<512MB）才降到 swangle', () => {
+    assert.equal(preflight.recommendGpu({ vendor: 'amd', accelOk: true, vramMB: 256 }).gpuMode, 'swangle');
   });
 
   test('显卡型号读不到时不乱猜，交回 auto', () => {
@@ -95,12 +104,12 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
 
   console.log('\n[体检 · 场景判断]');
 
-  test('一切正常：level=good，建议 host 或 swangle，不强制 TCG', () => {
+  test('一切正常：level=good，建议 host（用上独显/核显），不强制 TCG', () => {
     const r = preflight.evaluate({ hw: hwBase(), settings: {} });
     assert.equal(r.level, 'good', r.summary);
     assert.equal(r.patch.engine.forceTcg, false);
     assert.equal(r.patch.engine.gpuMode, 'auto');
-    assert.equal(r.recommended.gpuMode, 'swangle');
+    assert.equal(r.recommended.gpuMode, 'host');
   });
 
   test('BIOS 虚拟化没开：判 bad，只给「进 BIOS」的手动指引，不假装能一键', () => {
@@ -205,7 +214,7 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
     const v = drivers.validateDriver(r.driver);
     assert.equal(v.ok, true, v.errors.join('；'));
     assert.deepEqual(v.driver.match.gpuVendor, ['amd']);
-    assert.equal(v.driver.effect.gpuMode, 'swangle');
+    assert.equal(v.driver.effect.gpuMode, 'host', '生成的驱动应锁定 host 用上显卡，不再强制软件渲染');
     assert.equal(v.driver.effect.forceTcg, null, '有加速时不该写 forceTcg');
   });
 
@@ -227,8 +236,123 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
     assert.equal(typeof r.summary, 'string');
   });
 
+  test('WMI 读不到固件虚拟化字段、但加速实测可用：不再误报「读不到 CPU 虚拟化状态」', () => {
+    // issue #181 / #173：部分主板/安全加固环境下 VirtualizationFirmwareEnabled 为 null，
+    // 但 emulator -accel-check 已经证明 WHPX/AEHD 可用。
+    const hw = hwBase();
+    hw.cpu.vtSupported = 'unknown';
+    hw.cpu.vtFirmware = null;
+    hw.cpu.slat = 'unknown';
+    hw.virtualization.accelOk = true;
+    const r = preflight.evaluate({ hw });
+    assert.ok(r.items.some((i) => i.key === 'vt-ok'), '应给 vt-ok');
+    assert.ok(!r.items.some((i) => i.key === 'vt-unknown'), '不应再提示读不到虚拟化状态');
+    assert.equal(r.level, 'good', r.summary);
+  });
+
   test('collect() 是异步的（不阻塞界面）', () => {
     assert.equal(preflight.collect.constructor.name, 'AsyncFunction');
+  });
+
+  console.log('\n[体检 · 换机器才暴露的问题]');
+
+  test('ARM64 设备：明确提示模拟器不适用', () => {
+    const hw = hwBase();
+    hw.arch = 'arm64';
+    const it = preflight.evaluate({ hw }).items.find((i) => i.key === 'arch-arm');
+    assert.ok(it, 'ARM64 必须有提示');
+    assert.equal(it.level, 'warn');
+    assert.ok(/ARM/i.test(it.title));
+  });
+
+  test('x64 设备不产生 ARM 提示', () => {
+    const it = preflight.evaluate({ hw: hwBase() }).items.find((i) => i.key === 'arch-arm');
+    assert.equal(it, undefined);
+  });
+
+  test('HVCI 开启且只能靠 AEHD：提示关内存完整性', () => {
+    const hw = hwBase();
+    hw.security = { hvci: true };
+    hw.virtualization.accelOk = false;
+    hw.virtualization.accelKind = 'none';
+    const it = preflight.evaluate({ hw }).items.find((i) => i.key === 'hvci-on');
+    assert.ok(it, '应提示 HVCI 拦截 AEHD');
+    assert.equal(it.level, 'warn');
+  });
+
+  test('HVCI 开启但已跑在 WHPX：不打扰用户', () => {
+    const hw = hwBase();
+    hw.security = { hvci: true };
+    hw.virtualization.accelOk = true;
+    hw.virtualization.accelKind = 'whpx';
+    assert.equal(preflight.evaluate({ hw }).items.find((i) => i.key === 'hvci-on'), undefined);
+  });
+
+  test('数据目录在 exFAT / 网络盘 / U 盘：都要提示', () => {
+    for (const disk of [
+      { letter: 'D', fileSystem: 'EXFAT', driveType: 3 },
+      { letter: 'Z', fileSystem: 'NTFS', driveType: 4 },
+      { letter: 'E', fileSystem: 'FAT32', driveType: 2 },
+    ]) {
+      const hw = hwBase();
+      hw.disk = disk;
+      const it = preflight.evaluate({ hw }).items.find((i) => i.key === 'disk-fs');
+      assert.ok(it, `${disk.fileSystem}/${disk.driveType} 应提示`);
+      assert.ok(it.detail.includes(disk.letter), '提示里要带盘符');
+    }
+  });
+
+  test('本地 NTFS 不提示磁盘类型', () => {
+    const hw = hwBase();
+    hw.disk = { letter: 'C', fileSystem: 'NTFS', driveType: 3 };
+    assert.equal(preflight.evaluate({ hw }).items.find((i) => i.key === 'disk-fs'), undefined);
+  });
+
+  test('UNC 数据目录（域账户被重定向到网络共享）按网络盘处理', () => {
+    // 企业域里 %APPDATA% 常被文件夹重定向到 \\server\users\...，没有盘符。
+    // 旧实现会从 server 里抓一个 S:，去查本地 S 盘，结论直接漏掉。
+    assert.equal(preflight.diskLetterOf('\\\\server\\share\\apkstart'), '');
+    assert.equal(preflight.diskLetterOf('D:\\ApkStartData'), 'D');
+    const hw = hwBase();
+    hw.disk = { letter: '', unc: true, fileSystem: 'NTFS', driveType: 0 };
+    const it = preflight.evaluate({ hw }).items.find((i) => i.key === 'disk-fs');
+    assert.ok(it, 'UNC 必须提示');
+    assert.ok(/UNC/.test(it.detail), '提示里要说明是网络共享');
+  });
+
+  test('非 ASCII 路径 + 8.3 关闭：判 bad；短名可用则不报', () => {
+    const hw = hwBase();
+    hw.dataPath = { nonAscii: true, shortOk: false };
+    const it = preflight.evaluate({ hw }).items.find((i) => i.key === 'path-nonascii');
+    assert.ok(it, '没有短名兜底时必须报出来');
+    assert.equal(it.level, 'bad');
+    hw.dataPath = { nonAscii: true, shortOk: true };
+    assert.equal(preflight.evaluate({ hw }).items.find((i) => i.key === 'path-nonascii'), undefined,
+      '短名可用时不该吓用户');
+  });
+
+  test('显卡厂商识别覆盖中文 / 日文 / 韩文命名', () => {
+    const { gpuVendorOf } = require('../src/core/doctor');
+    assert.equal(gpuVendorOf('NVIDIA GeForce RTX 4060 Laptop GPU'), 'nvidia');
+    assert.equal(gpuVendorOf('AMD Radeon(TM) Graphics'), 'amd');
+    assert.equal(gpuVendorOf('Intel(R) UHD Graphics 620'), 'intel');
+    assert.equal(gpuVendorOf('英特尔(R) UHD Graphics 620'), 'intel', '中文系统');
+    assert.equal(gpuVendorOf('インテル(R) Iris(R) Xe Graphics'), 'intel', '日文系统');
+    assert.equal(gpuVendorOf('인텔(R) UHD Graphics'), 'intel', '韩文系统');
+    assert.equal(gpuVendorOf('Microsoft Basic Display Adapter'), 'unknown');
+  });
+
+  test('PowerShell 探测脚本强制 UTF-8 输出（非中文系统不再乱码）', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'preflight.js'), 'utf8');
+    assert(/\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/.test(src),
+      'psJson 必须先把控制台输出编码设成 UTF-8，否则日文/俄文系统的 JSON 会解析失败');
+    assert(/stripBom/.test(src), '要兼容 BOM');
+  });
+
+  test('collect 会带上数据目录（用来查所在卷类型）', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'preflight.js'), 'utf8');
+    assert(/collect\(\{[^}]*dataDir/.test(src) || /dataDir = ''/.test(src), 'collect 要接受 dataDir');
+    assert(/Win32_LogicalDisk/.test(src), '要查数据目录所在卷的文件系统/类型');
   });
 
   test('评估是纯函数：同样的输入必须得到同样的配置', () => {

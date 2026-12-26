@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const store = require('./store');
+const { t } = require('./i18n');
 const { parseApk } = require('./apk');
 const { ZipFile } = require('./zip');
 const { iconToIco, writeShortcut, removeShortcut, safeFileName, shortcutExt } = require('./shortcut');
@@ -17,6 +18,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** APK 只有 ARM 原生库（国产 App 绝大多数如此） */
 function isArmOnly(meta) {
   return !!(meta && meta.abis && meta.abis.length && !meta.abis.some((a) => /x86/i.test(a)));
+}
+
+/**
+ * 当前「正在运行的」安卓是否具备 ARM 转译能力。
+ * 关键：镜像文件在不在磁盘上（playImageInfo().ok）与当前这台模拟器有没有开翻译层是两回事。
+ * 复用旧版本 / 旧快照拉起的模拟器时，Play 镜像明明在，abilist 里却没有 arm —— 这时候装
+ * ARM-only 应用必然 INSTALL_FAILED_NO_MATCHING_ABIS。返回 null 表示探测不到，交给安装失败
+ * 后的重试兜底，绝不因为「探测不到」就挡住安装。
+ */
+async function runningHasArm(client) {
+  try {
+    const out = String(await client.shell('getprop ro.product.cpu.abilist', { timeout: 6000 }).catch(() => ''));
+    if (!out.trim()) return null;
+    return /arm/i.test(out);
+  } catch (_) {
+    return null;
+  }
 }
 
 /**
@@ -31,7 +49,7 @@ async function parseBundle(filePath) {
   const cleanup = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) { /* ignore */ } };
   try {
     const apkNames = zip.names().filter((n) => /\.apk$/i.test(n));
-    if (!apkNames.length) throw new Error('这个安装包里没有找到 APK 分片（可能不是 .apks/.xapk）');
+    if (!apkNames.length) throw new Error(t('installer.noSplits'));
     fs.mkdirSync(dir, { recursive: true });
     const files = [];
     for (let i = 0; i < apkNames.length; i++) {
@@ -45,7 +63,7 @@ async function parseBundle(filePath) {
     for (const f of files) {
       try { meta = parseApk(f); break; } catch (_) { /* 分片里没有清单 */ }
     }
-    if (!meta) throw new Error('拆分包的 base APK 解析失败');
+    if (!meta) throw new Error(t('installer.baseParseFailed'));
     return { meta, files, cleanup };
   } catch (e) {
     cleanup();
@@ -105,9 +123,9 @@ class Installer {
   async ensureCompatImage(onProgress) {
     const prov = this.runtime.provisioner;
     if (prov.playImageInfo().ok) return true;
-    onProgress({ stage: 'runtime', message: '首次安装 ARM 应用：正在下载兼容镜像（约 1.5GB，只需一次）…' });
+    onProgress({ stage: 'runtime', message: t('installer.compat.downloading') });
     await prov.installPlayImage((p) => onProgress({ stage: 'runtime', message: p.message, percent: p.percent }));
-    if (!prov.playImageInfo().ok) throw new Error('兼容镜像下载失败，请检查网络后重试');
+    if (!prov.playImageInfo().ok) throw new Error(t('installer.compat.downloadFailed'));
     return true;
   }
 
@@ -115,7 +133,7 @@ class Installer {
   async switchToCompat(onProgress) {
     const apps = store.getApps();
     store.saveSettings({ runtime: { compatImage: true } });
-    onProgress({ stage: 'runtime', message: '正在切换到兼容镜像并重启运行时…' });
+    onProgress({ stage: 'runtime', message: t('installer.compat.switching') });
     try { await this.runtime.stop(); } catch (_) { /* ignore */ }
     // 等旧设备从 adb 列表里消失，避免被 ensure() 当成可复用实例
     for (let i = 0; i < 12; i += 1) {
@@ -125,9 +143,13 @@ class Installer {
       // eslint-disable-next-line no-await-in-loop
       await sleep(1000);
     }
+    // 关键：必须作废旧快照。快照里存着「无翻译层」时的内存与磁盘状态，
+    // 不清掉，ensure() 会直接从快照恢复 —— 镜像换了翻译层却根本没生效，
+    // 于是重装还是 NO_MATCHING_ABIS，用户看到「切换了还是不行」。
+    try { this.runtime.emulator?.invalidateSnapshot(); } catch (_) { /* ignore */ }
     const rt = await this.runtime.ensure({ onLog: (m) => onProgress({ stage: 'runtime', message: m }) });
     if (!rt.ok) {
-      const err = new Error(rt.error || '切换兼容镜像后运行时不可用');
+      const err = new Error(rt.error || t('installer.compat.runtimeUnavailable'));
       err.needsSetup = rt.needsSetup || 'provision';
       throw err;
     }
@@ -144,14 +166,14 @@ class Installer {
           // eslint-disable-next-line no-await-in-loop
           await rt.client.install(app.apkPath);
         }
-        onProgress({ stage: 'runtime', message: `正在恢复已装应用 ${app.label}…` });
+        onProgress({ stage: 'runtime', message: t('installer.compat.restoring', [app.label]) });
       } catch (_) { /* 单个应用恢复失败不阻塞 */ }
     }
     return rt;
   }
 
   async install(filePath, onProgress = () => {}) {
-    onProgress({ stage: 'parse', message: '正在解析 APK…' });
+    onProgress({ stage: 'parse', message: t('installer.parsing') });
     let meta;
     let bundle = null;
     if (/\.(apks|xapk)$/i.test(filePath)) {
@@ -162,7 +184,7 @@ class Installer {
     }
     onProgress({
       stage: 'parse-done',
-      message: `已识别 ${meta.label}（${meta.package}）`,
+      message: t('installer.recognized', [meta.label, meta.package]),
       meta: { label: meta.label, package: meta.package, versionName: meta.versionName },
     });
 
@@ -193,19 +215,21 @@ class Installer {
     }
 
     try {
-      // 零配置：仅含 ARM 库的应用自动补齐带 ARM 翻译层的镜像，用户不用开任何开关
-      if (isArmOnly(meta) && !this.runtime.provisioner.playImageInfo().ok) {
-        await this.ensureCompatImage(onProgress);
-        const switched = await this.switchToCompat(onProgress);
-        return this.finishInstall(switched, meta, filePath, bundle, onProgress);
-      }
-
-      onProgress({ stage: 'runtime', message: '正在准备安卓运行时…' });
-      const rt = await this.runtime.ensure({ onLog: (m) => onProgress({ stage: 'runtime', message: m }) });
+      onProgress({ stage: 'runtime', message: t('installer.preparing') });
+      let rt = await this.runtime.ensure({ onLog: (m) => onProgress({ stage: 'runtime', message: m }) });
       if (!rt.ok) {
-        const err = new Error(rt.error || '运行时不可用');
+        const err = new Error(rt.error || t('installer.runtimeUnavailable'));
         err.needsSetup = rt.needsSetup || 'provision';
         throw err;
+      }
+
+      // 零配置 ARM 兼容：先看「当前这台运行时」有没有翻译能力，而不是看镜像文件在不在磁盘上。
+      // 复用了旧版本/旧快照拉起、没开翻译层的模拟器时，playImageInfo().ok 也是 true，
+      // 光靠它会漏掉，于是装到一半才报 NO_MATCHING_ABIS。这里提前切一次，省掉那段白等。
+      if (isArmOnly(meta) && await runningHasArm(rt.client) === false) {
+        onProgress({ stage: 'runtime', message: t('installer.armSwitching') });
+        await this.ensureCompatImage(onProgress);
+        rt = await this.switchToCompat(onProgress);
       }
       return await this.finishInstall(rt, meta, filePath, bundle, onProgress);
     } finally {
@@ -219,18 +243,32 @@ class Installer {
     const existing = store.getApp(meta.package);
     // 装完之后旧 quickboot 快照里的磁盘状态就过期了，留着会导致「装好的应用重启后又不见了」
     try { this.runtime.emulator?.invalidateSnapshot(); } catch (_) { /* ignore */ }
-    onProgress({ stage: 'install', message: existing ? '正在更新应用…' : '正在安装应用…' });
+    onProgress({ stage: 'install', message: existing ? t('installer.updating') : t('installer.installing') });
     try {
       if (bundle) await client.installMultiple(bundle.files);
       else await client.install(filePath);
     } catch (e) {
-      // 到了这一步还报 ABI 不匹配：说明当前运行时是 AOSP 镜像，自动切兼容镜像再装一次
-      if (e.code === 'NO_MATCHING_ABIS' && !this.runtime.provisioner.playImageInfo().ok) {
+      // 到了这一步报 ABI 不匹配，就是「当前这台运行时没有 ARM 翻译层」的铁证 —— 不需要
+      // 再去猜 playImageInfo()。以前用 `!playImageInfo().ok` 当开关，镜像文件明明在磁盘上
+      // 却复用了无翻译的旧模拟器时，重试被跳过、直接抛错，可界面还照旧显示
+      // 「正在自动切换兼容镜像后重试」，于是出现「红色安装失败 + 文案说正在重试」的怪事。
+      // 现在无条件切一次：错误本身就是重试理由。
+      if (e.code === 'NO_MATCHING_ABIS') {
+        onProgress({ stage: 'runtime', message: t('installer.armSwitchingReinstall') });
         await this.ensureCompatImage(onProgress);
         const rt2 = await this.switchToCompat(onProgress);
-        onProgress({ stage: 'install', message: '已切换兼容镜像，正在重新安装…' });
-        if (bundle) await rt2.client.installMultiple(bundle.files);
-        else await rt2.client.install(filePath);
+        onProgress({ stage: 'install', message: t('installer.switchedReinstalling') });
+        try {
+          if (bundle) await rt2.client.installMultiple(bundle.files);
+          else await rt2.client.install(filePath);
+        } catch (e2) {
+          // 已经切到兼容镜像仍失败：这次必须说实话，别再说「正在重试」。
+          const raw2 = (e2 && e2.message) || String(e2 || '');
+          const err = new Error(t('installer.stillFailedAfterSwitch', [meta.label, raw2]));
+          err.code = e2 && e2.code ? e2.code : 'NO_MATCHING_ABIS';
+          err.abiRetried = true;
+          throw err;
+        }
       } else {
         throw e;
       }
@@ -302,37 +340,39 @@ class Installer {
       // 用户手动设过 orientationOverride 时以用户的为准，这里只是「默认值」。
       orientation: meta.orientation || (existing ? existing.orientation || null : null),
       pinned: existing ? !!existing.pinned : false,
+      // 重新装过 = 权限表可能被重置，清掉「已授过」缓存，下次启动重新核一遍
+      permGranted: false,
     };
 
     store.upsertApp(app);
 
     const settings = store.getSettings();
     if (settings.createShortcutOnInstall) {
-      onProgress({ stage: 'shortcut', message: '正在创建桌面快捷方式…' });
+      onProgress({ stage: 'shortcut', message: t('installer.shortcutCreating') });
       try {
         app.shortcutPath = this.createShortcut(app);
         store.upsertApp({ package: app.package, shortcutPath: app.shortcutPath });
       } catch (e) {
-        onProgress({ stage: 'shortcut-warn', message: `快捷方式创建失败：${e.message}` });
+        onProgress({ stage: 'shortcut-warn', message: t('installer.shortcutFailed', [e.message]) });
       }
     }
 
     // 兼容性提示：只有 ARM 原生库时，x86 运行时需要转译层
     const warnings = [];
     if (meta.minSdk && meta.minSdk > 34) {
-      warnings.push(`此应用要求 Android ${meta.minSdk}+，高于当前运行时，可能无法正常运行。`);
+      warnings.push(t('installer.warn.minSdk', [meta.minSdk]));
     }
     if (iconFallback === 'placeholder') {
-      warnings.push('应用图标无法解析（可能是特殊格式的自适应图标），快捷方式暂时使用占位图标。');
+      warnings.push(t('installer.warn.iconPlaceholder'));
     } else if (iconFallback === 'webp-decode-failed') {
-      warnings.push('应用图标（WebP）解码失败，快捷方式暂时使用占位图标。');
+      warnings.push(t('installer.warn.iconWebp'));
     }
     client.batteryOptimizeOff(meta.package).catch(() => {});
     // 装应用时作废了旧快照，这里补排一次：空闲时把「已装好新应用」的状态存下来，
     // 否则下次开机要重新冷启动（20 多秒）。
     try { this.runtime.scheduleSnapshotSave?.(12000); } catch (_) { /* ignore */ }
 
-    onProgress({ stage: 'done', message: `${app.label} 安装完成`, app });
+    onProgress({ stage: 'done', message: t('installer.done', [app.label]), app });
     return { app, warnings, engine: rt.engine };
   }
 
@@ -351,7 +391,7 @@ class Installer {
       args,
       iconIcoPath: ico,
       iconPngPath: png,
-      description: `${app.label} — 由 ApkStart 运行`,
+      description: t('installer.shortcutDescription', [app.label]),
       cwd: this.ctx.cwd,
       // 每个应用一个 AUMID：任务栏上按应用分组，不会全挤到 ApkStart 里
       appUserModelId: `RoutineMiku.ApkStart.${app.package}`.slice(0, 128),
@@ -381,7 +421,7 @@ class Installer {
         errors.push(`${fallback}: ${e.message}`);
       }
     }
-    if (!first) throw new Error(errors.join('; ') || '创建快捷方式失败');
+    if (!first) throw new Error(errors.join('; ') || t('installer.shortcutCreateFailed'));
     // 开始菜单那份的路径也存下来，卸载时一起删
     if (startMenuPath || first) {
       store.upsertApp({ package: app.package, startMenuPath });
@@ -448,13 +488,13 @@ class Installer {
     let rt = await this.runtime.ensure({ onLog });
     onMark('ensure done');
     if (!rt.ok) {
-      const err = new Error(rt.error || '运行时不可用');
+      const err = new Error(rt.error || t('installer.runtimeUnavailable'));
       err.needsSetup = rt.needsSetup;
       throw err;
     }
     // 分辨率要在拉起应用之前改，避免 wm size 触发配置变更把刚启动的 Activity 重建
     if (beforeStart) {
-      const replaced = await beforeStart(rt).catch((e) => { onLog(`显示适配跳过：${e.message}`); return null; });
+      const replaced = await beforeStart(rt).catch((e) => { onLog(t('installer.displaySkipped', [e.message])); return null; });
       // beforeStart 可以返回一个新的 rt（重启运行时后旧 client 已失效），
       // 后续全部用新的。不返回就继续用原来的。
       if (replaced && replaced.client) rt = replaced;
@@ -475,13 +515,13 @@ class Installer {
     if (rt.engine === 'emulator' || rt.engine === 'builtin') {
       let net = await this.runtime.waitForNetwork({ onLog, timeoutMs: 20000 }).catch(() => null);
       if (net && net.ok) {
-        onLog(`虚拟机网络就绪（${net.ip || ''}）`);
+        onLog(t('installer.netReady', [net.ip || '']));
       } else {
         // 等不到网络时，做一次**非破坏性**的补救：把「已保存但不会自动连」
         // 的 AndroidWifi 点一下。它不重启虚拟机、不碰用户数据，只是拉起设置页
         // 点一条已保存的热点，所以放在启动路径上是安全的。
         // 实机上「虚拟机一直没网」绝大多数就是这个原因（见 emulator.repairWifi）。
-        onLog('虚拟机连不上 Wi-Fi，正在尝试重新连接…');
+        onLog(t('installer.wifiReconnecting'));
         try {
           // 注意：repairWifi 挂在 engine（this.runtime）上，不在 rt 上。
           // rt 是 ensure() 的返回对象 { ok, client, engine, ... }，里面只有 client；
@@ -491,7 +531,7 @@ class Installer {
           if (fixed) {
             net = await this.runtime.waitForNetwork({ onLog, timeoutMs: 15000 }).catch(() => null);
             if (net && net.ok) {
-              onLog(`虚拟机网络已恢复（${net.ip || ''}）`);
+              onLog(t('installer.netRestored', [net.ip || '']));
               // 关键：把「网络已连上」这个状态立刻存进快照。
               // 不存的话下次开机还是从「没网」的旧快照恢复，每次都要再花十几秒重连。
               // 用 forceSnapshotSave 是因为马上要启动应用，永远等不到「空闲」。
@@ -500,10 +540,10 @@ class Installer {
           }
         } catch (e) {
           // 不要把异常吞得无声无息：这条日志就是「重连到底跑没跑」的唯一证据。
-          onLog(`自动重连 Wi-Fi 失败：${e.message}`);
+          onLog(t('installer.wifiReconnectFailed', [e.message]));
         }
         if (!net || !net.ok) {
-          onLog('虚拟机网络还没就绪，先启动应用（联网页面可能稍后才加载出来）');
+          onLog(t('installer.netNotReady'));
         }
       }
     }
@@ -522,10 +562,10 @@ class Installer {
       let installed = false;
       try { installed = await rt.client.isInstalled(pkg); } catch (_) { /* 当作未安装，走重装 */ }
       if (!installed) {
-        onLog('应用文件缺失（快照与数据不一致），正在用本地备份自动重装…');
+        onLog(t('installer.reinstalling'));
         // 重装前作废快照：否则旧快照的 packages.xml 仍说「已装」，下次又不对
         try { this.runtime.emulator?.invalidateSnapshot(); } catch (_) { /* ignore */ }
-        await rt.client.install(app.apkPath).catch((e) => onLog(`自动安装失败：${e.message}`));
+        await rt.client.install(app.apkPath).catch((e) => onLog(t('installer.autoInstallFailed', [e.message])));
       }
     }
     // 观察 25 秒并要求「连续存活 5 秒」才算启动成功。
@@ -598,12 +638,12 @@ class Installer {
         // eslint-disable-next-line no-await-in-loop
         ok = started ? await staysAlive() : false;
         onMark(`alive #${attempt} ${ok}`);
-        if (!ok && attempt < 3) onLog(`应用启动后退出（第 ${attempt} 次），正在自动重试…`);
+        if (!ok && attempt < 3) onLog(t('installer.exitedRetry', [attempt]));
       }
       if (!ok) {
         // 兜底：异常退出会留下「半初始化」的数据，导致之后每次都崩。
         // 清一次应用数据再拉起来，成功率最高（用户不必自己去设置里清缓存）。
-        onLog('应用连续退出，正在重置应用数据后重试…');
+        onLog(t('installer.exitedReset'));
         await rt.client.shell(`pm clear ${pkg}`, { timeout: 20000 }).catch(() => '');
         await sleep(800);
         // pm clear 会把运行时权限一并清掉，必须重新授，否则会卡在系统授权框
@@ -615,23 +655,39 @@ class Installer {
         if (!ok) await rt.client.dismissPermissionDialog().catch(() => {});
       }
       if (!ok) {
-        const err = new Error('应用启动后立即退出，已自动重试并重置应用数据仍未成功');
+        const err = new Error(t('installer.unstable'));
         err.code = 'APP_UNSTABLE';
         throw err;
       }
     } catch (e) {
-      if (e.code === 'APP_CRASHED' && !this.runtime.provisioner.playImageInfo().ok) {
-        // 崩溃来自 ARM 翻译层：自动切镜像、重装备份 APK、再启动一次
-        onLog('检测到 ARM 翻译层崩溃，正在自动切换兼容镜像…');
-        await this.ensureCompatImage(onLog ? (m) => onLog(m.message || '') : () => {});
-        const rt2 = await this.switchToCompat((m) => onLog(m.message || ''));
-        if (app && app.apkPath && fs.existsSync(app.apkPath)) {
-          try { await rt2.client.install(app.apkPath); } catch (_) { /* 保留原包 */ }
+      if (e.code === 'APP_CRASHED' && e.crash) {
+        // 崩溃日志明确指向 ARM 翻译层。关键：0.6.3 只有一份带翻译层的通用镜像，
+        // playImageInfo().ok 恒为 true —— 不能再拿 !ok 当「要不要切镜像」的开关，
+        // 那样这个分支永远进不去，手册承诺的「自动重试」就成了死代码。
+        // 真正要问的是「当前这台运行时有没有翻译能力」：
+        //   没有翻译层 / 压根没有兼容镜像文件 → 切镜像 + 重启才有意义
+        //     （轻量版首次遇到 ARM 应用、复用了无翻译层的旧快照/旧运行时）；
+        //   翻译层已生效 → 崩溃是应用自身与翻译层的兼容性限制（如 DoBadTrampoline、
+        //     反模拟检测），再切一次还是同一份镜像，纯属白等，如实抛中文结论即可。
+        const hasArm = await runningHasArm(rt.client);
+        const playReady = this.runtime.provisioner.playImageInfo().ok;
+        const needSwitch = hasArm === false || !playReady;
+        if (needSwitch) {
+          onLog(t('installer.armDisabledSwitching'));
+          await this.ensureCompatImage((m) => onLog(m.message || ''));
+          const rt2 = await this.switchToCompat((m) => onLog(m.message || ''));
+          if (app && app.apkPath && fs.existsSync(app.apkPath)) {
+            try { await rt2.client.install(app.apkPath); } catch (_) { /* 保留原包 */ }
+          }
+          await rt2.client.startApp(app ? app.package : pkg, app ? app.activity : null, {
+            freeform: settings.freeform,
+            bounds: app ? app.bounds : null,
+          });
+        } else {
+          // 翻译层已经生效，这次崩溃属于应用自身的反模拟 / 兼容性限制，不是故障。
+          // friendlyLaunchError 已给出中文结论并指向手册 6.3，直接抛出即可。
+          throw e;
         }
-        await rt2.client.startApp(app ? app.package : pkg, app ? app.activity : null, {
-          freeform: settings.freeform,
-          bounds: app ? app.bounds : null,
-        });
       } else {
         throw e;
       }
